@@ -28,7 +28,14 @@ __pycache__/
 *.key
 !deploy/gcp/ca-cert.pem
 
+# Terraform local state
+deploy/gcp/.terraform/
+deploy/gcp/*.tfstate*
+
 # OMNeT++
 omnetpp/out/
 omnetpp/results/
 omnetpp/.oppbuildspec
+omnetpp/Makefile
+omnetpp/cbrb-sim
+omnetpp/.cmdenv-log

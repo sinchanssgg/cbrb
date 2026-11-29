@@ -1,45 +1,37 @@
-//! CRBB experiment controller.
-//!
-//! Subcommands:
-//!   serve  -- run an HTTP coordination service for one experiment
-//!   generate-tls -- emit a CA + per-node certs + controller signing key
-//!
-//! The controller issues a reader-set certificate after dissemination
-//! completes (after `auth_delay_ms`), signs it with ed25519, and pushes
-//! it to nodes via HTTP polling.
+//! Trusted experiment coordinator for one CBRB instance.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{ensure, Context, Result};
 use axum::{
     extract::State,
+    http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
 use clap::{Parser, Subcommand};
-use ed25519_dalek::{Signer, SigningKey};
+use crbb::node::{ControlReceipt, Metrics, ReaderCertificate};
+use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::info;
 
-#[derive(Parser, Debug)]
-#[command(about = "CRBB experiment controller")]
+#[derive(Parser)]
+#[command(about = "CBRB experiment controller")]
 struct Args {
     #[command(subcommand)]
-    cmd: Cmd,
+    command: Command,
 }
 
-#[derive(Subcommand, Debug)]
-enum Cmd {
-    /// Run the coordination server for one experiment.
+#[derive(Subcommand)]
+enum Command {
     Serve {
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: SocketAddr,
-        /// Number of nodes
         #[arg(long)]
         n: u32,
         #[arg(long)]
@@ -48,236 +40,317 @@ enum Cmd {
         c: u32,
         #[arg(long)]
         message_len: usize,
-        /// Delay after start before issuing the reader-set certificate.
-        #[arg(long, default_value = "1000")]
+        #[arg(long, default_value_t = 0)]
+        sender_id: u32,
+        #[arg(long, default_value_t = 1)]
+        sequence: u64,
+        /// Reader IDs selected by the experiment. Defaults to the first non-sender.
+        #[arg(long, value_delimiter = ',')]
+        readers: Vec<u32>,
+        /// Delay after the sender and designated peers adopt the commitment.
+        #[arg(long, default_value_t = 1000)]
         auth_delay_ms: u64,
-        /// Outfile for collected metrics (JSON).
+        /// Wait for these participants to adopt before authorization. Defaults to all.
+        #[arg(long, value_delimiter = ',')]
+        wait_for: Vec<u32>,
+        #[arg(long, default_value = "tls/controller.key")]
+        signing_key: PathBuf,
+        /// Node receipt public keys. Defaults to receipts.json next to the signing key.
+        #[arg(long)]
+        receipt_keys: Option<PathBuf>,
         #[arg(long, default_value = "run.json")]
-        out: String,
+        out: PathBuf,
     },
-    /// Generate a CA, N node certs, and a controller signing key.
     GenerateTls {
         #[arg(long)]
         n: u32,
         #[arg(long, default_value = "tls")]
-        out_dir: String,
+        out_dir: PathBuf,
     },
 }
 
-// --- Serve state ---
+struct Controller {
+    n: u32,
+    t: u32,
+    c: u32,
+    state: Mutex<Experiment>,
+    wait_for: BTreeSet<u32>,
+    auth_delay: Duration,
+    certificate: ReaderCertificate,
+    receipt_keys: Vec<VerifyingKey>,
+    message_len: usize,
+    out: PathBuf,
+}
 
-struct State {
+#[derive(Default)]
+struct Experiment {
+    ready: BTreeSet<u32>,
+    adopted: BTreeSet<u32>,
+    authorization_at: Option<Instant>,
+    metrics: BTreeMap<u32, Metrics>,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
     n: u32,
     t: u32,
     c: u32,
     message_len: usize,
-    auth_delay_ms: u64,
-    out: String,
-    registered: Mutex<BTreeSet<u32>>,
-    ready: Mutex<BTreeSet<u32>>,
-    start_time: Mutex<Option<Instant>>,
-    cert: Mutex<Option<ReaderCertificate>>,
-    metrics: Mutex<HashMap<u32, serde_json::Value>>,
-    signing_key: SigningKey,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct ReaderCertificate {
-    pub mid: (u32, u64),
-    pub readers: Vec<u32>,
-    pub signature: Vec<u8>,
+    mid: (u32, u64),
+    readers: &'a [u32],
+    nodes: &'a BTreeMap<u32, Metrics>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let args = Args::parse();
-    match args.cmd {
-        Cmd::GenerateTls { n, out_dir } => generate_tls(n, &out_dir),
-        Cmd::Serve {
+    match Args::parse().command {
+        Command::GenerateTls { n, out_dir } => generate_tls(n, &out_dir),
+        Command::Serve {
             bind,
             n,
             t,
             c,
             message_len,
+            sender_id,
+            sequence,
+            mut readers,
+            wait_for,
             auth_delay_ms,
+            signing_key,
+            receipt_keys,
             out,
-        } => serve(bind, n, t, c, message_len, auth_delay_ms, out).await,
-    }
-}
-
-async fn serve(
-    bind: SocketAddr,
-    n: u32,
-    t: u32,
-    c: u32,
-    message_len: usize,
-    auth_delay_ms: u64,
-    out: String,
-) -> Result<()> {
-    let signing_key = SigningKey::generate(&mut OsRng);
-    let state = Arc::new(State {
-        n,
-        t,
-        c,
-        message_len,
-        auth_delay_ms,
-        out,
-        registered: Mutex::new(BTreeSet::new()),
-        ready: Mutex::new(BTreeSet::new()),
-        start_time: Mutex::new(None),
-        cert: Mutex::new(None),
-        metrics: Mutex::new(HashMap::new()),
-        signing_key,
-    });
-
-    // Background task: issue certificate after auth_delay
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            // Wait until all ready
-            loop {
-                let n_ready = state.ready.lock().await.len();
-                if n_ready as u32 >= state.n {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        } => {
+            ensure!(
+                crbb::protocol::valid_population(n, t, c) && sender_id < n,
+                "invalid population"
+            );
+            if readers.is_empty() {
+                readers.push((0..n).find(|&id| id != sender_id).unwrap());
             }
-            let start = Instant::now();
-            *state.start_time.lock().await = Some(start);
-            info!(n = state.n, "all ready; starting experiment");
-
-            tokio::time::sleep(Duration::from_millis(state.auth_delay_ms)).await;
-
-            // Sample reader set: k = t+c+1 random correct nodes (assume no
-            // Byzantines in this simple controller; the test harness
-            // configures reader sets to be disjoint from Byzantine set).
-            let k = (state.t + state.c + 1) as usize;
-            let mut readers: Vec<u32> = (0..state.n).collect();
-            use rand::seq::SliceRandom;
-            readers.shuffle(&mut OsRng);
-            readers.truncate(k);
             readers.sort_unstable();
-
-            let mid = (0u32, 1u64);
-            let msg = ReaderCertificate::signing_bytes(mid, &readers);
-            let sig = state.signing_key.sign(&msg).to_bytes().to_vec();
-            let cert = ReaderCertificate {
-                mid,
-                readers,
-                signature: sig,
+            ensure!(
+                readers.iter().all(|&id| id < n && id != sender_id)
+                    && readers.windows(2).all(|pair| pair[0] != pair[1]),
+                "invalid reader set"
+            );
+            ensure!(
+                wait_for.iter().all(|&id| id < n),
+                "invalid adoption participant"
+            );
+            let wait_for = if wait_for.is_empty() {
+                (0..n).collect()
+            } else {
+                wait_for.into_iter().chain([sender_id]).collect()
             };
-            info!(readers = ?cert.readers, "issuing reader-set certificate");
-            *state.cert.lock().await = Some(cert);
-        });
+            let receipt_keys =
+                receipt_keys.unwrap_or_else(|| signing_key.with_file_name("receipts.json"));
+            let public_bytes: Vec<[u8; 32]> =
+                serde_json::from_slice(&std::fs::read(receipt_keys)?)?;
+            ensure!(
+                public_bytes.len() == n as usize,
+                "expected one receipt key per node"
+            );
+            let receipt_keys = public_bytes
+                .iter()
+                .map(VerifyingKey::from_bytes)
+                .collect::<Result<Vec<_>, _>>()?;
+            let bytes = zeroize::Zeroizing::new(std::fs::read(signing_key)?);
+            let key =
+                SigningKey::from_bytes(bytes.as_slice().try_into().context("invalid signing key")?);
+            let mid = (sender_id, sequence);
+            let signature = key
+                .sign(&ReaderCertificate::signing_bytes(mid, &readers))
+                .to_bytes()
+                .to_vec();
+            let controller = Arc::new(Controller {
+                n,
+                t,
+                c,
+                state: Mutex::default(),
+                wait_for,
+                auth_delay: Duration::from_millis(auth_delay_ms),
+                receipt_keys,
+                certificate: ReaderCertificate {
+                    mid,
+                    readers,
+                    signature,
+                },
+                message_len,
+                out,
+            });
+            let app = Router::new()
+                .route("/register", post(register))
+                .route("/ready", post(ready))
+                .route("/adopted", post(adopted))
+                .route("/start", get(start))
+                .route("/progress", get(progress))
+                .route("/cert", get(certificate))
+                .route("/done", post(done))
+                .route("/finished", get(finished))
+                .with_state(controller);
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            info!(addr = %bind, "controller listening");
+            axum::serve(listener, app).await?;
+            Ok(())
+        }
     }
+}
 
-    // Background task: after all done, write the JSON outfile
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                let m = state.metrics.lock().await;
-                if m.len() as u32 >= state.n {
-                    let out_path = state.out.clone();
-                    let data = serde_json::to_vec_pretty(&*m).unwrap();
-                    tokio::fs::write(&out_path, &data).await.ok();
-                    info!(path = %out_path, "wrote metrics");
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        });
+impl Controller {
+    fn authenticated(&self, receipt: &ControlReceipt, event: &str) -> bool {
+        self.receipt_keys
+            .get(receipt.id as usize)
+            .is_some_and(|key| receipt.verify(self.certificate.mid, event, key))
     }
-
-    let app = Router::new()
-        .route("/register", post(register))
-        .route("/ready", post(ready))
-        .route("/start", get(start))
-        .route("/cert", get(get_cert))
-        .route("/done", post(done))
-        .with_state(state);
-
-    info!(addr = %bind, "controller listening");
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    axum::serve(listener, app).await?;
-    Ok(())
 }
 
-#[derive(Deserialize)]
-struct IdReq {
-    id: u32,
+async fn register(
+    State(controller): State<Arc<Controller>>,
+    Json(req): Json<ControlReceipt>,
+) -> StatusCode {
+    if controller.authenticated(&req, "register") {
+        StatusCode::OK
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
 }
 
-async fn register(State(s): State<Arc<State>>, Json(req): Json<IdReq>) -> Json<serde_json::Value> {
-    s.registered.lock().await.insert(req.id);
-    Json(serde_json::json!({"ok": true}))
+async fn ready(
+    State(controller): State<Arc<Controller>>,
+    Json(req): Json<ControlReceipt>,
+) -> StatusCode {
+    if !controller.authenticated(&req, "ready") {
+        return StatusCode::UNAUTHORIZED;
+    }
+    controller.state.lock().await.ready.insert(req.id);
+    StatusCode::OK
 }
 
-async fn ready(State(s): State<Arc<State>>, Json(req): Json<IdReq>) -> Json<serde_json::Value> {
-    s.ready.lock().await.insert(req.id);
-    Json(serde_json::json!({"ok": true}))
+async fn adopted(
+    State(controller): State<Arc<Controller>>,
+    Json(req): Json<ControlReceipt>,
+) -> StatusCode {
+    if !controller.authenticated(&req, "adopted") {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let mut state = controller.state.lock().await;
+    if !state.ready.contains(&req.id) {
+        return StatusCode::BAD_REQUEST;
+    }
+    state.adopted.insert(req.id);
+    if state.authorization_at.is_none() && controller.wait_for.is_subset(&state.adopted) {
+        state.authorization_at = Some(Instant::now() + controller.auth_delay);
+    }
+    StatusCode::OK
 }
 
-async fn start(State(s): State<Arc<State>>) -> Json<serde_json::Value> {
-    let ready = s.ready.lock().await.len() as u32;
-    let go = ready >= s.n;
+async fn start(State(controller): State<Arc<Controller>>) -> Json<serde_json::Value> {
+    let go = controller.state.lock().await.ready.len() == controller.n as usize;
     Json(serde_json::json!({"go": go}))
 }
 
-async fn get_cert(State(s): State<Arc<State>>) -> Json<Option<ReaderCertificate>> {
-    let g = s.cert.lock().await;
-    Json(g.clone())
+async fn progress(State(controller): State<Arc<Controller>>) -> Json<serde_json::Value> {
+    let state = controller.state.lock().await;
+    Json(serde_json::json!({
+        "adopted": state.adopted,
+        "reported": state.metrics.keys().collect::<Vec<_>>(),
+        "authorized": state.authorization_at.is_some_and(|time| time <= Instant::now()),
+    }))
 }
 
-#[derive(Deserialize)]
-struct DoneReq {
-    id: u32,
-    metrics: serde_json::Value,
+async fn certificate(State(controller): State<Arc<Controller>>) -> Json<Option<ReaderCertificate>> {
+    let state = controller.state.lock().await;
+    Json(
+        state
+            .authorization_at
+            .filter(|&time| time <= Instant::now())
+            .map(|_| controller.certificate.clone()),
+    )
 }
 
-async fn done(State(s): State<Arc<State>>, Json(req): Json<DoneReq>) -> Json<serde_json::Value> {
-    s.metrics.lock().await.insert(req.id, req.metrics);
-    Json(serde_json::json!({"ok": true}))
-}
-
-// --- TLS generation ---
-
-fn generate_tls(n: u32, out_dir: &str) -> Result<()> {
-    std::fs::create_dir_all(out_dir)?;
-    std::fs::create_dir_all(format!("{}/nodes", out_dir))?;
-
-    // CA
-    let ca_key = KeyPair::generate()?;
-    let mut ca_params = CertificateParams::new(vec![])?;
-    ca_params.distinguished_name = DistinguishedName::new();
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, "CRBB Test CA");
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca_cert = ca_params.self_signed(&ca_key)?;
-    std::fs::write(format!("{}/ca-cert.pem", out_dir), ca_cert.pem())?;
-    std::fs::write(format!("{}/ca-key.pem", out_dir), ca_key.serialize_pem())?;
-
-    // Per-node certs
-    let ca_kp = KeyPair::from_pem(&ca_key.serialize_pem())?;
-    let ca_cert_for_signing = CertificateParams::from_ca_cert_pem(&ca_cert.pem())?
-        .self_signed(&ca_kp)?;
-
-    for i in 0..n {
-        let kp = KeyPair::generate()?;
-        let mut params = CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
-        params.distinguished_name = DistinguishedName::new();
-        params.distinguished_name.push(DnType::CommonName, format!("node-{}", i));
-        let cert = params.signed_by(&kp, &ca_cert_for_signing, &ca_kp)?;
-        std::fs::write(format!("{}/nodes/{}-cert.pem", out_dir, i), cert.pem())?;
-        std::fs::write(format!("{}/nodes/{}-key.pem", out_dir, i), kp.serialize_pem())?;
+async fn done(
+    State(controller): State<Arc<Controller>>,
+    Json(req): Json<ControlReceipt>,
+) -> StatusCode {
+    if !controller.authenticated(&req, "done") {
+        return StatusCode::UNAUTHORIZED;
     }
-    info!(dir = out_dir, n, "generated TLS material");
+    let Some(metrics) = req.metrics.filter(|metrics| metrics.node_id == req.id) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let mut state = controller.state.lock().await;
+    state.metrics.insert(req.id, metrics);
+    if state.metrics.len() == controller.n as usize {
+        let report = Report {
+            n: controller.n,
+            t: controller.t,
+            c: controller.c,
+            message_len: controller.message_len,
+            mid: controller.certificate.mid,
+            readers: &controller.certificate.readers,
+            nodes: &state.metrics,
+        };
+        let result = async {
+            let temp = controller.out.with_extension("json.tmp");
+            tokio::fs::write(&temp, serde_json::to_vec_pretty(&report)?).await?;
+            tokio::fs::rename(&temp, &controller.out).await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::error!(%error, "could not write metrics");
+            state.metrics.remove(&req.id);
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    }
+    StatusCode::OK
+}
+
+async fn finished(State(controller): State<Arc<Controller>>) -> Json<serde_json::Value> {
+    let finished = controller.state.lock().await.metrics.len() == controller.n as usize;
+    Json(serde_json::json!({"finished": finished}))
+}
+
+fn generate_tls(n: u32, dir: &Path) -> Result<()> {
+    ensure!(n > 0, "at least one TLS identity is required");
+    std::fs::create_dir_all(dir.join("nodes"))?;
+    let tls = crbb::test_support::generate_tls(n)?;
+    std::fs::write(dir.join("ca-cert.pem"), &tls.ca)?;
+    let mut receipt_keys = Vec::with_capacity(n as usize);
+    for (i, (cert, key)) in tls.certs.iter().zip(&tls.keys).enumerate() {
+        let receipt_key = SigningKey::generate(&mut OsRng);
+        write_secret(
+            &dir.join(format!("nodes/{i}-receipt.key")),
+            &receipt_key.to_bytes(),
+        )?;
+        receipt_keys.push(receipt_key.verifying_key().to_bytes());
+        std::fs::write(dir.join(format!("nodes/{i}-cert.pem")), cert)?;
+        write_secret(&dir.join(format!("nodes/{i}-key.pem")), key)?;
+    }
+    std::fs::write(
+        dir.join("receipts.json"),
+        serde_json::to_vec(&receipt_keys)?,
+    )?;
+    let key = SigningKey::generate(&mut OsRng);
+    write_secret(&dir.join("controller.key"), &key.to_bytes())?;
+    std::fs::write(dir.join("controller.pub"), key.verifying_key().as_bytes())?;
+    Ok(())
+}
+
+fn write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(bytes)?;
     Ok(())
 }

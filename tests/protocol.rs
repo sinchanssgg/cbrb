@@ -1,249 +1,281 @@
-//! Pure state-machine tests: one per lemma, plus cleanup audit.
-
-use crbb::crypto::*;
-use crbb::message::{Message, Mid};
+use crbb::byzantine::{ByzantineConfig, ByzantineMode};
+use crbb::crypto::{decode_checked, encode_message, CommitVec, SharePair};
+use crbb::message::{Message, Vote};
 use crbb::protocol::{In, Node, Out};
-use rand::thread_rng;
+use crbb::test_support::deliver_messages;
+use crbb::variant::Variant;
+use curve25519_dalek::Scalar;
+use rand::{rngs::StdRng, SeedableRng};
 use std::collections::BTreeSet;
 
-const N: u32 = 7;
-const T: u32 = 2;
-const C: u32 = 1;
-const MSG_LEN: usize = 32;
+const MID: (u32, u64) = (0, 1);
+const PAYLOAD: [u8; 32] = [0x11; 32];
 
-fn wire(nodes: &mut [Node], outs_per_node: Vec<Vec<Out>>) {
-    for (idx, outs) in outs_per_node.into_iter().enumerate() {
-        for out in outs {
-            match out {
-                Out::ToAll(m) => {
-                    for dst in 0..nodes.len() {
-                        let mut rng = thread_rng();
-                        let next = nodes[dst].handle(&mut rng, In::Recv { from: idx as u32, msg: m.clone() });
-                        if !next.is_empty() {
-                            // Feed recursively
-                            let mut stack = vec![(dst, next)];
-                            while let Some((d, oo)) = stack.pop() {
-                                for o2 in oo {
-                                    match o2 {
-                                        Out::ToAll(mm) => {
-                                            for dd in 0..nodes.len() {
-                                                let mut rng = thread_rng();
-                                                let n2 = nodes[dd].handle(&mut rng, In::Recv { from: d as u32, msg: mm.clone() });
-                                                if !n2.is_empty() {
-                                                    stack.push((dd, n2));
-                                                }
-                                            }
-                                        }
-                                        Out::To(p, mm) => {
-                                            let mut rng = thread_rng();
-                                            let n2 = nodes[p as usize].handle(&mut rng, In::Recv { from: d as u32, msg: mm });
-                                            if !n2.is_empty() {
-                                                stack.push((p as usize, n2));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Out::To(p, m) => {
-                    let mut rng = thread_rng();
-                    let next = nodes[p as usize].handle(&mut rng, In::Recv { from: idx as u32, msg: m });
-                    let mut stack = vec![(p as usize, next)];
-                    while let Some((d, oo)) = stack.pop() {
-                        for o2 in oo {
-                            match o2 {
-                                Out::ToAll(mm) => {
-                                    for dd in 0..nodes.len() {
-                                        let mut rng = thread_rng();
-                                        let n2 = nodes[dd].handle(&mut rng, In::Recv { from: d as u32, msg: mm.clone() });
-                                        if !n2.is_empty() {
-                                            stack.push((dd, n2));
-                                        }
-                                    }
-                                }
-                                Out::To(p, mm) => {
-                                    let mut rng = thread_rng();
-                                    let n2 = nodes[p as usize].handle(&mut rng, In::Recv { from: d as u32, msg: mm });
-                                    if !n2.is_empty() {
-                                        stack.push((p as usize, n2));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+fn cluster(variant: Variant) -> Vec<Node> {
+    (0..7)
+        .map(|id| Node::new(id, 7, 2, 1, PAYLOAD.len()).with_variant(variant))
+        .collect()
+}
+
+fn authorization(
+    nodes: &mut [Node],
+    readers: BTreeSet<u32>,
+    rng: &mut StdRng,
+) -> Vec<(u32, Vec<Out>)> {
+    nodes
+        .iter_mut()
+        .map(|node| {
+            (
+                node.id,
+                node.handle(
+                    rng,
+                    In::Certificate {
+                        mid: MID,
+                        readers: readers.clone(),
+                    },
+                ),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn authorized_delivery_and_cleanup_with_withholding_and_forgery() {
+    for variant in [Variant::Crbb, Variant::CrbbH] {
+        let mut rng = StdRng::seed_from_u64(23);
+        let mut nodes = cluster(variant);
+        nodes[1].byz.mode = ByzantineMode::WithholdShares;
+        nodes[2].byz.mode = ByzantineMode::ForgeSupply;
+        let messages = nodes[0].initiate(&mut rng, MID, &PAYLOAD);
+        assert!(deliver_messages(&mut nodes, vec![(0, messages)], &mut rng).is_empty());
+        assert!(nodes.iter().all(|node| node.instances[&MID].vk.is_some()));
+        let invalid = authorization(&mut nodes, BTreeSet::from([0, 3]), &mut rng);
+        assert!(invalid.iter().all(|(_, outs)| outs.is_empty()));
+        assert!(nodes
+            .iter()
+            .all(|node| node.instances[&MID].reader_set.is_none()));
+        let events = authorization(&mut nodes, BTreeSet::from([3, 4]), &mut rng);
+        let mut outputs = deliver_messages(&mut nodes, events, &mut rng);
+        outputs.sort_by_key(|(id, _, _)| *id);
+        assert_eq!(outputs.len(), 2);
+        for ((id, mid, output), expected) in outputs.into_iter().zip([3, 4]) {
+            assert_eq!((id, mid), (expected, MID));
+            assert_eq!(output.unwrap().as_slice(), PAYLOAD);
+        }
+        for node in &nodes[1..] {
+            let inst = &node.instances[&MID];
+            assert!(inst.own_share.is_some());
+            assert!(inst.shares.is_empty() && inst.pending.is_empty());
+            assert_eq!(inst.recon_done, [3, 4].contains(&node.id));
+            assert_eq!(
+                inst.distinct_shares_verified,
+                if inst.recon_done { 4 } else { 0 }
+            );
         }
     }
 }
 
-fn setup() -> (Vec<Node>, Mid, Vec<u8>) {
-    let mut nodes: Vec<Node> = (0..N)
-        .map(|i| Node::new(i, N, T, C, MSG_LEN))
-        .collect();
-    let mid: Mid = (0, 1);
-    let payload = vec![0x11u8; MSG_LEN];
-    let mut rng = thread_rng();
-    let outs = nodes[0].initiate(&mut rng, mid, &payload);
-    // Wire with recursive feeding
-    let mut stack: Vec<(usize, Vec<Out>)> = vec![(0, outs)];
-    while let Some((src, outs)) = stack.pop() {
-        for out in outs {
-            match out {
-                Out::ToAll(m) => {
-                    for dst in 0..N as usize {
-                        let mut rng = thread_rng();
-                        let next = nodes[dst].handle(&mut rng, In::Recv { from: src as u32, msg: m.clone() });
-                        if !next.is_empty() {
-                            stack.push((dst, next));
-                        }
-                    }
-                }
-                Out::To(p, m) => {
-                    let mut rng = thread_rng();
-                    let next = nodes[p as usize].handle(&mut rng, In::Recv { from: src as u32, msg: m });
-                    if !next.is_empty() {
-                        stack.push((p as usize, next));
-                    }
-                }
-            }
-        }
-    }
-    // After Bracha, deliver cert
-    let k = (T + C + 1) as usize;
-    let readers: BTreeSet<u32> = (0..k as u32).collect();
-    let mut stack: Vec<(usize, Vec<Out>)> = Vec::new();
-    for i in 0..N as usize {
-        let mut rng = thread_rng();
-        let outs = nodes[i].handle(
+#[test]
+fn baseline_waits_for_ready_quorum_and_authenticates_carry() {
+    let mut rng = StdRng::seed_from_u64(8);
+    let mut nodes = cluster(Variant::Crbb);
+    let outs = nodes[0].initiate(&mut rng, MID, &PAYLOAD);
+    let Out::ToAll(Message::Carry { vk, .. }) = outs.last().unwrap() else {
+        panic!()
+    };
+    let node = &mut nodes[6];
+    assert!(node
+        .handle(
             &mut rng,
-            In::Certificate { mid, readers: readers.clone() },
+            In::Recv {
+                from: 1,
+                msg: Message::Carry {
+                    mid: MID,
+                    vk: vk.clone()
+                }
+            }
+        )
+        .is_empty());
+    let vote = Vote::Full(vk.clone());
+    for from in 0..5 {
+        node.handle(
+            &mut rng,
+            In::Recv {
+                from,
+                msg: Message::Echo {
+                    mid: MID,
+                    vote: vote.clone(),
+                },
+            },
         );
-        if !outs.is_empty() {
-            stack.push((i, outs));
-        }
     }
-    while let Some((src, outs)) = stack.pop() {
-        for out in outs {
-            match out {
-                Out::ToAll(m) => {
-                    for dst in 0..N as usize {
-                        let mut rng = thread_rng();
-                        let next = nodes[dst].handle(&mut rng, In::Recv { from: src as u32, msg: m.clone() });
-                        if !next.is_empty() {
-                            stack.push((dst, next));
-                        }
-                    }
-                }
-                Out::To(p, m) => {
-                    let mut rng = thread_rng();
-                    let next = nodes[p as usize].handle(&mut rng, In::Recv { from: src as u32, msg: m });
-                    if !next.is_empty() {
-                        stack.push((p as usize, next));
-                    }
-                }
-            }
-        }
-    }
-    (nodes, mid, payload)
-}
-
-#[test]
-fn test_agreement() {
-    let (nodes, mid, _) = setup();
-    let outputs: Vec<_> = nodes
-        .iter()
-        .filter_map(|n| n.instances.get(&mid).and_then(|i| i.output.clone()))
-        .collect();
-    assert!(!outputs.is_empty(), "no reader reconstructed");
-    let first = &outputs[0];
-    for o in &outputs {
-        assert_eq!(o, first, "readers disagree");
+    assert!(node.instances[&MID].vk.is_none());
+    for from in 0..5 {
+        node.handle(
+            &mut rng,
+            In::Recv {
+                from,
+                msg: Message::Ready {
+                    mid: MID,
+                    vote: vote.clone(),
+                },
+            },
+        );
+        assert_eq!(node.instances[&MID].vk.is_some(), from == 4);
     }
 }
 
 #[test]
-fn test_totality() {
-    let (nodes, mid, _) = setup();
-    // If at least one reader reconstructed, all should have.
-    let any_recon = nodes
-        .iter()
-        .any(|n| n.instances.get(&mid).map(|i| i.recon_done).unwrap_or(false));
-    if any_recon {
-        for (idx, n) in nodes.iter().enumerate() {
-            let readers = n.instances.get(&mid).and_then(|i| i.reader_set.as_ref());
-            if let Some(rs) = readers {
-                if rs.contains(&(idx as u32)) {
-                    let recon = n.instances.get(&mid).map(|i| i.recon_done).unwrap_or(false);
-                    assert!(recon, "reader {} did not reconstruct", idx);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn test_cleanup_audit() {
-    let (nodes, mid, _) = setup();
-    for n in nodes.iter() {
-        if let Some(inst) = n.instances.get(&mid) {
-            if inst.recon_done {
-                assert!(inst.shares.is_empty(), "foreign shares remain");
-                assert!(inst.pending.is_empty(), "pending remain");
-                assert!(inst.own_share.is_some(), "own share was erased");
-            }
-        }
-    }
-}
-
-#[test]
-fn test_own_share_retained() {
-    let (nodes, mid, _) = setup();
-    for n in nodes.iter() {
-        if let Some(inst) = n.instances.get(&mid) {
-            if inst.recon_done {
-                assert!(inst.own_share.is_some(), "own share must be retained");
-            }
-        }
-    }
-}
-
-#[test]
-fn test_invalid_share_rejected() {
-    // A Byzantine (node 0) sends a malformed share to node 1.
-    let mut nodes: Vec<Node> = (0..N)
-        .map(|i| Node::new(i, N, T, C, MSG_LEN))
-        .collect();
-    let mid: Mid = (0, 1);
-    let vk = {
-        let mut rng = thread_rng();
-        let m = 1;
-        let payload = vec![0u8; 4];
-        let m_vec = crbb::crypto::encode_message(&payload);
-        let d = T + C;
-        let p = crbb::crypto::sample_poly(&mut rng, d as usize, m_vec);
-        let q = crbb::crypto::sample_blinding(&mut rng, d as usize, m);
-        crbb::crypto::CommitVec::new(&p.coeffs, &q.coeffs)
+fn digest_retrieves_vector_after_rejecting_bad_reply() {
+    let mut rng = StdRng::seed_from_u64(8);
+    let mut nodes = cluster(Variant::CrbbH);
+    let outs = nodes[0].initiate(&mut rng, MID, &PAYLOAD);
+    let Out::ToAll(Message::Carry { vk, .. }) = outs.last().unwrap() else {
+        panic!()
     };
-    let bogus = SharePair {
-        sigma: vec![curve25519_dalek::scalar::Scalar::from(123u64)],
-        tau: vec![curve25519_dalek::scalar::Scalar::from(456u64)],
-    };
-    let mut rng = thread_rng();
-    let _ = nodes[1].handle(
+    let digest = crbb::crypto::digest_vk(MID, vk);
+    let node = &mut nodes[6];
+    for from in 0..3 {
+        node.handle(
+            &mut rng,
+            In::Recv {
+                from,
+                msg: Message::Echo {
+                    mid: MID,
+                    vote: Vote::Digest(digest),
+                },
+            },
+        );
+    }
+    for from in 0..5 {
+        let events = node.handle(
+            &mut rng,
+            In::Recv {
+                from,
+                msg: Message::Ready {
+                    mid: MID,
+                    vote: Vote::Digest(digest),
+                },
+            },
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|out| matches!(out, Out::To(_, Message::Request { .. })))
+                .count(),
+            if from == 4 { 3 } else { 0 }
+        );
+    }
+    let wrong = CommitVec::new(
+        &vec![vec![Scalar::ONE; 2]; 4],
+        &vec![vec![Scalar::ZERO; 2]; 4],
+    );
+    node.handle(
         &mut rng,
         In::Recv {
             from: 0,
-            msg: Message::Supply {
-                mid,
-                origin: 3,
-                pair: bogus,
+            msg: Message::Reply {
+                mid: MID,
+                vk: wrong,
             },
         },
     );
-    // Node 1 should not accept the bogus share
-    let shares = nodes[1].instances.get(&mid).map(|i| i.shares.len()).unwrap_or(0);
-    assert_eq!(shares, 0, "bogus share accepted");
+    assert!(node.instances[&MID].vk.is_none());
+    node.handle(
+        &mut rng,
+        In::Recv {
+            from: 1,
+            msg: Message::Reply {
+                mid: MID,
+                vk: vk.clone(),
+            },
+        },
+    );
+    assert_eq!(node.instances[&MID].vk.as_ref(), Some(vk));
+}
+
+#[test]
+fn late_own_share_is_dispatched_after_reconstruction() {
+    for variant in [Variant::Crbb, Variant::CrbbH] {
+        let mut rng = StdRng::seed_from_u64(2);
+        let mut nodes = cluster(variant);
+        let mut initial = nodes[0].initiate(&mut rng, MID, &PAYLOAD);
+        let index = initial
+            .iter()
+            .position(|out| matches!(out, Out::To(3, Message::Share { .. })))
+            .unwrap();
+        let late = initial.remove(index);
+        deliver_messages(&mut nodes, vec![(0, initial)], &mut rng);
+        let auth = authorization(&mut nodes, BTreeSet::from([3, 4]), &mut rng);
+        assert_eq!(deliver_messages(&mut nodes, auth, &mut rng).len(), 2);
+        assert!(nodes[3].instances[&MID].own_share.is_none());
+        let Out::To(3, msg) = late else { panic!() };
+        let out = nodes[3].handle(&mut rng, In::Recv { from: 0, msg });
+        assert!(matches!(
+            out.as_slice(),
+            [Out::To(4, Message::Supply { origin: 3, .. })]
+        ));
+        assert!(nodes[3].instances[&MID].own_share.is_some());
+    }
+}
+
+#[test]
+fn pending_messages_are_deduplicated_and_nonreader_erases_them() {
+    let mut rng = StdRng::seed_from_u64(5);
+    let mut node = Node::new(5, 7, 2, 1, PAYLOAD.len());
+    for _ in 0..10 {
+        let msg = Message::Supply {
+            mid: MID,
+            origin: 4,
+            pair: SharePair {
+                sigma: vec![Scalar::ZERO; 2],
+                tau: vec![Scalar::ZERO; 2],
+            },
+        };
+        assert!(node.handle(&mut rng, In::Recv { from: 4, msg }).is_empty());
+    }
+    assert_eq!(node.instances[&MID].pending.len(), 1);
+    node.handle(
+        &mut rng,
+        In::Certificate {
+            mid: MID,
+            readers: BTreeSet::from([3]),
+        },
+    );
+    assert!(node.instances[&MID].pending.is_empty());
+}
+
+#[test]
+fn targeted_share_relays_to_every_reader() {
+    for variant in [Variant::Crbb, Variant::CrbbH] {
+        let mut rng = StdRng::seed_from_u64(77);
+        let mut nodes = cluster(variant);
+        let helper = ByzantineConfig {
+            mode: ByzantineMode::WithholdBeyondK,
+            designated_helper: Some(1),
+            helper_target_reader: Some(3),
+            ..Default::default()
+        };
+        nodes[0].byz = helper.clone();
+        nodes[1].byz = helper;
+        let initial = nodes[0].initiate(&mut rng, MID, &PAYLOAD);
+        deliver_messages(&mut nodes, vec![(0, initial)], &mut rng);
+        assert!(nodes[5].instances[&MID].own_share.is_none());
+        let auth = authorization(&mut nodes, BTreeSet::from([3, 4]), &mut rng);
+        let delivered = deliver_messages(&mut nodes, auth, &mut rng);
+        assert_eq!(delivered.len(), 2);
+        assert!(delivered
+            .into_iter()
+            .all(|(_, _, payload)| payload.unwrap().as_slice() == PAYLOAD));
+    }
+}
+
+#[test]
+fn decode_rejects_out_of_range_coordinates_and_padding() {
+    assert_eq!(
+        decode_checked(&encode_message(&PAYLOAD), PAYLOAD.len()),
+        Some(PAYLOAD.to_vec())
+    );
+    assert!(decode_checked(&[Scalar::from(256u64)], 1).is_none());
+    assert!(decode_checked(&[], 1).is_none());
 }

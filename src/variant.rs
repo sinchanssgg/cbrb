@@ -11,11 +11,18 @@ pub enum Variant {
 }
 
 impl Variant {
-    pub fn parse(s: &str) -> Self {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Crbb => "cbrb",
+            Self::CrbbH => "cbrb-h",
+        }
+    }
+
+    pub fn try_parse(s: &str) -> anyhow::Result<Self> {
         match s {
-            "crbb" => Variant::Crbb,
-            "crbb-h" | "crbbh" | "h" => Variant::CrbbH,
-            _ => panic!("unknown variant: {}", s),
+            "" | "crbb" | "cbrb" => Ok(Self::Crbb),
+            "crbb-h" | "cbrb-h" | "crbbh" | "h" => Ok(Self::CrbbH),
+            _ => anyhow::bail!("unknown variant: {s}"),
         }
     }
 }

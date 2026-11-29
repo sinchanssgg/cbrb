@@ -9,7 +9,7 @@ struct Args {
     /// Path to a JSON config file
     #[arg(short, long)]
     config: PathBuf,
-        /// Override variant: "crbb" (default) or "crbb-h".
+    /// Override variant: "crbb" (default) or "crbb-h".
     #[arg(long)]
     variant: Option<String>,
 
@@ -22,26 +22,25 @@ struct Args {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
     let args = Args::parse();
-    let bytes = tokio::fs::read(&args.config).await?;
-    let cfg: Config = serde_json::from_slice(&bytes)?;
+    let bytes = zeroize::Zeroizing::new(tokio::fs::read(&args.config).await?);
     let mut cfg: Config = serde_json::from_slice(&bytes)?;
+    drop(bytes);
     if let Some(v) = args.variant {
         cfg.variant = v;
     }
     if let Some(b) = args.byzantine {
         cfg.byzantine.mode = match b.as_str() {
-            "honest" | "" => crate::byzantine::ByzantineMode::Honest,
-            "s1" => crate::byzantine::ByzantineMode::WithholdShares,
-            "s2" => crate::byzantine::ByzantineMode::ForgeSupply,
-            "s3" => crate::byzantine::ByzantineMode::EquivocateVK,
-            "s4" => crate::byzantine::ByzantineMode::WithholdBeyondK,
-            "s6" => crate::byzantine::ByzantineMode::FloodPending,
-            _ => panic!("unknown byzantine mode: {}", b),
+            "honest" | "" => crbb::byzantine::ByzantineMode::Honest,
+            "s1" => crbb::byzantine::ByzantineMode::WithholdShares,
+            "s2" | "s5" => crbb::byzantine::ByzantineMode::ForgeSupply,
+            "s3" => crbb::byzantine::ByzantineMode::EquivocateVK,
+            "s4" => crbb::byzantine::ByzantineMode::WithholdBeyondK,
+            "s6" => crbb::byzantine::ByzantineMode::FloodPending,
+            _ => anyhow::bail!("unknown Byzantine mode: {b}"),
         };
     }
     run(cfg).await

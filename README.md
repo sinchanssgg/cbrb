@@ -1,56 +1,57 @@
-# CRBB: Reader-Restricted Byzantine Broadcast
+# Confidential Byzantine Reliable Broadcast
 
-This repository contains the implementation, OMNeT++ model, deployment
-scripts, and evaluation artifacts for "Reader-Restricted Byzantine
-Broadcast with Post-Execution Component-State Confidentiality."
+Rust implementation and experiment tools for *Let's Keep It a Secret:
+Confidential Byzantine Reliable Broadcast*. CBRB uses full commitment
+vectors and exact share verification. CBRB-H uses digest-based Bracha
+dissemination and batched verification.
 
-The repository is named `cbrb`; the protocol is referred to as CRBB
-throughout.
+## Build and run
 
-## Layout
+Requires Rust 1.88 or newer, CMake, and a C/C++ toolchain. Scripts use Bash
+and Python 3.11 or newer.
 
-| Path | Contents |
-|------|----------|
-| `src/` | Rust implementation of CRBB and CRBB-H |
-| `src/bin/` | `node` and `controller` binaries |
-| `omnetpp/` | OMNeT++ discrete-event model |
-| `deploy/gcp/` | Terraform and startup scripts |
-| `scripts/` | Aggregation and Byzantine-scenario checks |
-| `benches/` | Criterion microbenchmarks |
-| `tests/` | Protocol unit tests and 7-node integration test |
+```sh
+cargo build --locked --release
+cargo test --locked
+./scripts/local_demo.sh cbrb-h
+./scripts/local_demo.sh cbrb
+```
 
-## Requirements
+The demo launches a localhost controller and seven node processes, verifies
+that both designated readers deliver, and writes a JSON report in `data/`.
 
-- Rust 1.75.0
-- OMNeT++ 6.0.3 (prebuilt Linux tarball is sufficient)
-- Optional: Terraform 1.5+, `gcloud`, `jq` (deployment)
-- Optional: Python 3.11+, `matplotlib` (plots)
+## Experiments
 
-## Build and test
+- `cargo bench --locked --bench crypto --bench crypto_batched` measures
+  native cryptographic operations.
+- `cargo bench --locked --bench e2e` measures complete in-process broadcasts.
+- `python3 scripts/check_safety.py data/*.json` checks authorized delivery,
+  agreement, and cleanup in controller reports.
+- `python3 scripts/aggregate.py --glob 'data/*.json'` generates CSV summaries
+  and PDF plots from controller reports. Requires matplotlib.
+- [OMNeT++ setup](omnetpp/README.md) runs the symbolic network model.
+- [GCP setup](deploy/gcp/README.md) provisions and runs a private, single-zone
+  cluster.
 
-    cargo build --release
-    cargo test
-    cargo bench
+## Node configuration
 
-## Reproducing the paper
+Generate a CA, node identities, and a controller signing key using
+`controller generate-tls`. The config generator writes one JSON
+configuration per process. Only the sender's configuration contains the
+broadcast payload, and each participant receives its own TLS key.
 
-1. Native primitive costs:
-       cargo bench --bench crypto --bench crypto_batched
+A `node` validates peer identities with mutual TLS and verifies the
+reader-set certificate using the pinned controller public key. The controller
+is a trusted experiment coordinator. By default it releases the certificate
+after every node signs a report of commitment adoption. Its HTTP control endpoints
+belong on the isolated experiment network. Payload hashes are omitted from
+reports by default and can be enabled for controlled tests.
 
-2. Simulation sweeps (from `omnetpp/`):
-       source <omnetpp-root>/setenv
-       opp_makemake --deep -I. -O out -o crbb-sim
-       make
-       ./out/clang-release/crbb-sim -u Cmdenv -c Baseline -n .
-
-3. Byzantine-scenario checks:
-       python3 scripts/check_byz.py s1 data/s1/*.json
-
-4. Figures:
-       python3 scripts/aggregate.py --glob 'data/*.json' --outdir figures/
-
-5. Deployment: see `deploy/gcp/README.md`.
-
-## License
-
-MIT. See `LICENSE`.
+For delayed-authorization experiments, set `checkpoint_path` on each
+shareholder to a file in a private directory. The node saves its adopted
+commitment and verified own share before reporting adoption. If all
+shareholders have saved checkpoints, they can restart before authorization
+with the same config while the sender stays offline. Keep the controller
+running and use its `--auth-delay-ms` option to leave time for the restart.
+Checkpoints are sealed when authorization begins to prevent replay of a
+completed delivery. The localhost tests exercise this restart path.

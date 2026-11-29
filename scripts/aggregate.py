@@ -1,137 +1,78 @@
 #!/usr/bin/env python3
-"""Aggregate raw JSON metrics into CSV and plot the four figures."""
+"""Summarize controller reports and plot traffic and local recovery latency."""
 
 import argparse
+import csv
 import glob
 import json
-import os
 from collections import defaultdict
+from pathlib import Path
+from statistics import median
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
-def load(paths):
-    runs = []
-    for p in paths:
-        with open(p) as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            for m in data.values():
-                m["_source"] = p
-                runs.append(m)
-        else:
-            for m in data:
-                m["_source"] = p
-                runs.append(m)
-    return runs
+def summarize(report):
+    nodes = list(report["nodes"].values())
+    variants = {node["variant"] for node in nodes}
+    if len(variants) != 1:
+        raise ValueError("all nodes in a run must use the same variant")
+    correct = [node for node in nodes if node["is_reader"] and not node["byzantine"]]
+    delivered = [node for node in correct if node["delivered"]]
+    last_latency = max((
+        (node["recon_done_at_ns"] - node["cert_adopted_at_ns"]) / 1e6
+        for node in delivered
+    ), default=None) if len(delivered) == len(correct) else None
+    return dict(
+        n=report["n"], t=report["t"], c=report["c"], message_len=report["message_len"],
+        variant=variants.pop(), readers=len(report["readers"]), correct_readers=len(correct),
+        delivered=len(delivered), sent_bytes=sum(node["bytes_sent"] for node in nodes),
+        last_local_recovery_ms=last_latency,
+    )
 
 
-def fig_share_count(runs, outdir):
-    """Adversary share count vs |R_mid|.
-
-    In the current controller the reader set size is not recorded; this
-    placeholder plots the observed distinct_shares_verified per node so
-    the plot harness is ready when the controller is instrumented.
-    """
-    fig, ax = plt.subplots(figsize=(6, 4))
-    xs, ys = [], []
-    for m in runs:
-        if m.get("delivered"):
-            xs.append(m["node_id"])
-            ys.append(m.get("distinct_shares_verified", 0))
-    if xs:
-        ax.scatter(xs, ys)
-    ax.set_xlabel("node id")
-    ax.set_ylabel("distinct verified shares")
-    ax.set_title("Adversary share count (placeholder — instrument |R_mid|)")
-    fig.tight_layout()
-    fig.savefig(os.path.join(outdir, "share_count.pdf"))
-    plt.close(fig)
-
-
-def fig_bytes(runs, outdir):
-    by_n = defaultdict(list)
-    for m in runs:
-        # n is not in metrics; skip if absent
-        n = m.get("n")
-        if n is None:
-            continue
-        total = m.get("bytes_sent", 0) + m.get("bytes_received", 0)
-        by_n[n].append(total)
-    if not by_n:
-        return
-    xs = sorted(by_n)
-    ys = [sum(by_n[n]) / len(by_n[n]) for n in xs]
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.plot(xs, ys, marker="o")
-    ax.set_xlabel("n")
-    ax.set_ylabel("bytes per broadcast")
-    ax.set_title("Communication vs n")
-    fig.tight_layout()
-    fig.savefig(os.path.join(outdir, "bytes.pdf"))
-    plt.close(fig)
-
-
-def fig_latency(runs, outdir):
-    lat = [m["recon_done_at_ns"] for m in runs if m.get("recon_done_at_ns")]
-    if not lat:
+def plot(runs, output, field, label):
+    groups = defaultdict(lambda: defaultdict(list))
+    for run in runs:
+        if run[field] is not None:
+            series = (run["variant"], run["readers"], run["message_len"])
+            groups[series][run["n"]].append(run[field])
+    if not groups:
         return
     fig, ax = plt.subplots(figsize=(6, 4))
-    ax.hist([x / 1e6 for x in lat], bins=20)
-    ax.set_xlabel("reconstruction latency (ms)")
-    ax.set_ylabel("count")
-    ax.set_title("Latency distribution")
+    for (variant, readers, size), values in sorted(groups.items()):
+        ns = sorted(values)
+        ax.plot(ns, [median(values[n]) for n in ns], marker="o",
+                label=f"{variant}, {readers} readers, {size} B")
+    ax.set_xlabel("Processes")
+    ax.set_ylabel(label)
+    ax.legend()
     fig.tight_layout()
-    fig.savefig(os.path.join(outdir, "latency.pdf"))
+    fig.savefig(output / f"{field}.pdf")
     plt.close(fig)
-
-
-def fig_state(runs, outdir):
-    ids = [m["node_id"] for m in runs if m.get("delivered")]
-    foreign = [m.get("foreign_shares_after_cleanup", 0) for m in runs if m.get("delivered")]
-    if not ids:
-        return
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.bar(ids, foreign)
-    ax.set_xlabel("reader id")
-    ax.set_ylabel("foreign shares after cleanup")
-    ax.set_title("Post-completion state audit (should be zero)")
-    fig.tight_layout()
-    fig.savefig(os.path.join(outdir, "state.pdf"))
-    plt.close(fig)
-
-
-def write_csv(runs, outdir):
-    import csv
-    fields = [
-        "node_id", "delivered", "delivered_hash", "distinct_shares_verified",
-        "bytes_sent", "bytes_received", "recon_done_at_ns",
-        "foreign_shares_after_cleanup", "pending_after_cleanup",
-    ]
-    path = os.path.join(outdir, "aggregate.csv")
-    with open(path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
-        w.writeheader()
-        for m in runs:
-            w.writerow(m)
-    print(f"wrote {path}")
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--glob", default="data/*.json")
-    ap.add_argument("--outdir", default="figures")
-    args = ap.parse_args()
-    os.makedirs(args.outdir, exist_ok=True)
-    runs = load(glob.glob(args.glob))
-    print(f"loaded {len(runs)} node-metrics records")
-    write_csv(runs, args.outdir)
-    fig_share_count(runs, args.outdir)
-    fig_bytes(runs, args.outdir)
-    fig_latency(runs, args.outdir)
-    fig_state(runs, args.outdir)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--glob", default="data/*.json")
+    parser.add_argument("--outdir", default=Path("figures"), type=Path)
+    args = parser.parse_args()
+    paths = sorted(glob.glob(args.glob))
+    if not paths:
+        parser.error(f"no reports matched {args.glob!r}")
+    runs = []
+    for path in paths:
+        with open(path) as source:
+            runs.append(dict(source=path, **summarize(json.load(source))))
+    args.outdir.mkdir(parents=True, exist_ok=True)
+    with (args.outdir / "aggregate.csv").open("w", newline="") as output:
+        writer = csv.DictWriter(output, fieldnames=list(runs[0]))
+        writer.writeheader()
+        writer.writerows(runs)
+    plot(runs, args.outdir, "sent_bytes", "Bytes sent per broadcast")
+    plot(runs, args.outdir, "last_local_recovery_ms", "Slowest reader recovery (ms)")
 
 
 if __name__ == "__main__":

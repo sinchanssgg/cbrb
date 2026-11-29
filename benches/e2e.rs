@@ -1,32 +1,45 @@
-//! Localhost end-to-end benchmark: 7 nodes, one broadcast, measure latency.
-//!
-//! This spins up a controller and n=7 nodes as separate OS processes
-//! would be overkill for a bench; instead we run them as tokio tasks.
+//! Complete in-process broadcast, including authorization and reconstruction.
 
+use crbb::protocol::{In, Node};
+use crbb::test_support::deliver_messages;
+use crbb::variant::Variant;
 use criterion::{criterion_group, criterion_main, Criterion};
-use std::time::Instant;
-
-fn run_one_cluster() -> std::time::Duration {
-    // For brevity, defer to the integration test harness. This bench
-    // measures a single end-to-end run in-process.
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        // In a full implementation, this spawns the controller and
-        // 7 node tasks (see tests/integration.rs for the wiring).
-        // Here we return a placeholder duration for the skeleton; the
-        // integration test is the authoritative e2e measurement.
-        let _ = Instant::now();
-        std::time::Duration::from_millis(0)
-    })
-}
+use rand::{rngs::StdRng, SeedableRng};
+use std::collections::BTreeSet;
 
 fn bench_e2e(c: &mut Criterion) {
-    c.bench_function("e2e_7node", |b| {
-        b.iter(run_one_cluster);
-    });
+    let payload = vec![0x42; 1024];
+    for (name, variant) in [("cbrb", Variant::Crbb), ("cbrb-h", Variant::CrbbH)] {
+        let mut rng = StdRng::seed_from_u64(17);
+        c.bench_function(&format!("in_process_7nodes/{name}"), |b| {
+            b.iter(|| {
+                let mut nodes: Vec<_> = (0..7)
+                    .map(|id| Node::new(id, 7, 2, 1, payload.len()).with_variant(variant))
+                    .collect();
+                let mid = (0, 1);
+                let initial = nodes[0].initiate(&mut rng, mid, &payload);
+                assert!(deliver_messages(&mut nodes, vec![(0, initial)], &mut rng).is_empty());
+                let readers = BTreeSet::from([3, 4]);
+                let auth = nodes
+                    .iter_mut()
+                    .map(|node| {
+                        let outs = node.handle(
+                            &mut rng,
+                            In::Certificate {
+                                mid,
+                                readers: readers.clone(),
+                            },
+                        );
+                        (node.id, outs)
+                    })
+                    .collect();
+                assert_eq!(
+                    deliver_messages(&mut nodes, auth, &mut rng).len(),
+                    readers.len()
+                );
+            })
+        });
+    }
 }
 
 criterion_group!(benches, bench_e2e);

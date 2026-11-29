@@ -1,6 +1,6 @@
+use crbb::crypto::*;
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use curve25519_dalek::scalar::Scalar;
-use crbb::crypto::*;
 use rand::thread_rng;
 
 fn bench_commit(c: &mut Criterion) {
@@ -75,5 +75,11 @@ fn bench_encode(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_commit, bench_verify, bench_lagrange, bench_encode);
+criterion_group!(
+    benches,
+    bench_commit,
+    bench_verify,
+    bench_lagrange,
+    bench_encode
+);
 criterion_main!(benches);

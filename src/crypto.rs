@@ -6,14 +6,13 @@
 //! - Share verification, Lagrange reconstruction, message encoding.
 
 use curve25519_dalek::{
-    ristretto::RistrettoPoint,
-    scalar::Scalar,
-    constants::RISTRETTO_BASEPOINT_POINT,
+    constants::RISTRETTO_BASEPOINT_POINT, ristretto::RistrettoPoint, scalar::Scalar,
     traits::Identity,
 };
 use rand_core::CryptoRngCore;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha512};
+use zeroize::ZeroizeOnDrop;
 
 /// Public generator g (Ristretto basepoint).
 pub const G: RistrettoPoint = RISTRETTO_BASEPOINT_POINT;
@@ -60,15 +59,29 @@ pub fn decode_message(v: &[Scalar], total_len: usize) -> Vec<u8> {
     out
 }
 
+/// Decode only vectors in the image of the fixed-length encoding.
+pub fn decode_checked(v: &[Scalar], total_len: usize) -> Option<Vec<u8>> {
+    if v.len() != num_coords(total_len) {
+        return None;
+    }
+    for (i, scalar) in v.iter().enumerate() {
+        let used = (total_len - i * CHUNK_BYTES).min(CHUNK_BYTES);
+        if scalar.as_bytes()[used..].iter().any(|&byte| byte != 0) {
+            return None;
+        }
+    }
+    Some(decode_message(v, total_len))
+}
+
 pub fn num_coords(msg_len: usize) -> usize {
-    (msg_len + CHUNK_BYTES - 1) / CHUNK_BYTES
+    msg_len.div_ceil(CHUNK_BYTES)
 }
 
 // ---------- Polynomials over vector coefficients ----------
 
 /// A vector polynomial: `coeffs[l]` is the coefficient of X^l,
 /// and each coefficient is a vector of length m.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct VectorPoly {
     pub coeffs: Vec<Vec<Scalar>>,
 }
@@ -90,7 +103,7 @@ impl VectorPoly {
 
 // ---------- Pedersen commitment vector ----------
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitVec {
     /// `vk[l][u] = g^{a_l[u]} γ^{b_l[u]}`; dimensions (d+1) × m.
     pub vk: Vec<Vec<RistrettoPoint>>,
@@ -151,7 +164,7 @@ impl CommitVec {
 
 // ---------- Share pair ----------
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct SharePair {
     pub sigma: Vec<Scalar>,
     pub tau: Vec<Scalar>,
@@ -185,11 +198,7 @@ pub fn lagrange_at_zero(points: &[(Scalar, SharePair)]) -> Vec<Scalar> {
 
 /// Sample a degree-d vector polynomial with constant term `m_vec`
 /// and random nonconstant coefficients.
-pub fn sample_poly<R: CryptoRngCore>(
-    rng: &mut R,
-    d: usize,
-    m_vec: Vec<Scalar>,
-) -> VectorPoly {
+pub fn sample_poly<R: CryptoRngCore>(rng: &mut R, d: usize, m_vec: Vec<Scalar>) -> VectorPoly {
     let m = m_vec.len();
     let mut coeffs = Vec::with_capacity(d + 1);
     coeffs.push(m_vec);
@@ -217,10 +226,7 @@ pub fn sample_blinding<R: CryptoRngCore>(rng: &mut R, d: usize, m: usize) -> Vec
     VectorPoly { coeffs }
 }
 
-
 // ================= CRBB-H additions: digest and batched verification =================
-
-use sha2::{Digest, Sha256};
 
 /// Domain-separated digest of a commitment vector bound to `mid`.
 pub fn digest_vk(mid: (u32, u64), vk: &CommitVec) -> [u8; 32] {
@@ -270,7 +276,7 @@ pub fn dot(r: &[Scalar], v: &[Scalar]) -> Scalar {
 
 /// Batched share verification: `g^<r,σ> · γ^<r,τ> = ∏_l combined[l]^{x^l}`.
 /// Accepts the same pairs as `CommitVec::verify` except with probability
-/// `≤ 1/q` per check for a fixed `r`.
+/// `1/q` for an invalid share independent of the uniformly sampled `r`.
 pub fn batch_verify(
     x: Scalar,
     sigma: &[Scalar],

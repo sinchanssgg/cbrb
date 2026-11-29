@@ -1,9 +1,6 @@
 //! Byzantine strategy for fault-injection experiments S1–S6.
 //!
-//! A process configured with `mode != Honest` deviates from the protocol
-//! according to the mode. The short-circuit in `Node::handle` consults
-//! the mode before dispatching the input; `Node::initiate` consults it
-//! before sending the sender's messages.
+//! These strategies alter sender distribution and shareholder dispatch.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,10 +8,9 @@ use serde::{Deserialize, Serialize};
 pub enum ByzantineMode {
     /// Correct behavior.
     Honest,
-    /// S1: withhold own share; never respond to COLLECT.
+    /// S1: withhold own share.
     WithholdShares,
-    /// S2: on COLLECT, send a forged share (random sigma/tau) in addition
-    /// to the real one, testing that readers reject invalid pairs.
+    /// S2/S5: send a forged pair before supplying the real one.
     ForgeSupply,
     /// S3: sender sends two different VKs to two partitions of the
     /// population, testing that Bracha agreement still holds.
@@ -37,7 +33,7 @@ pub struct ByzantineConfig {
     #[serde(default)]
     pub equivocate_partition: Vec<u32>,
     /// For S4: process ids skipped by the sender when distributing shares.
-    /// If empty, the sender skips the last `c + 1` correct processes.
+    /// If empty, keep the first k - 1 holders other than the designated helper.
     #[serde(default)]
     pub excluded_holders: Vec<u32>,
     /// For S4: process id of the Byzantine holder that acts as helper.
