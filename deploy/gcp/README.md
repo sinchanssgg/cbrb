@@ -36,3 +36,17 @@ TLS. The controller certificate is verified using its pinned signing key.
 
 When finished, destroy the experiment VMs with the same Terraform
 arguments used for provisioning.
+
+## Clock synchronization
+
+Set up chrony with a common UTC source on each VM and enable its Linux
+kernel synchronization via `rtcsync`. The runner checks each host with
+`chronyc waitsync` and selects the UTC experiment clock for the controller
+and all nodes. It uses the Linux NTP maximum-error estimate at each event.
+Keep the clock disciplined in slew mode during the measurement interval.
+
+The reported uncertainty includes the release clock's and delivery clocks'
+error estimates. The recovery figure displays the largest per-run clock
+uncertainty at each plotted median. Results with unsynchronized clocks or
+an ambiguous observation-window cutoff are excluded from that figure and
+identified in the CSV.

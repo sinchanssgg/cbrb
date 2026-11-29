@@ -36,7 +36,12 @@ fn launch_node(path: &Path) -> Child {
 
 #[test]
 fn localhost_signed_authorization_and_mutual_tls_for_both_variants() {
-    for (variant, restart) in [("cbrb", false), ("cbrb-h", false), ("cbrb-h", true)] {
+    for (variant, restart, missing_reader) in [
+        ("cbrb", false, false),
+        ("cbrb-h", false, false),
+        ("cbrb-h", true, false),
+        ("cbrb-h", true, true),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let tls = root.join("tls");
@@ -72,6 +77,10 @@ fn localhost_signed_authorization_and_mutual_tls_for_both_variants() {
                 "2,3",
                 "--auth-delay-ms",
                 if restart { "4000" } else { "0" },
+                "--observation-ms",
+                if missing_reader { "1500" } else { "15000" },
+                "--report-grace-ms",
+                if missing_reader { "100" } else { "5000" },
                 "--bind",
                 &bind,
                 "--signing-key",
@@ -124,6 +133,7 @@ fn localhost_signed_authorization_and_mutual_tls_for_both_variants() {
                     .try_into()
                     .unwrap(),
                 report_payload_hash: true,
+                experiment_clock: Default::default(),
                 checkpoint_path: (restart && id != 0)
                     .then(|| root.join(format!("{id}.checkpoint"))),
                 variant: variant.to_owned(),
@@ -166,6 +176,9 @@ fn localhost_signed_authorization_and_mutual_tls_for_both_variants() {
             }
             for id in 1..4 {
                 assert!(root.join(format!("{id}.checkpoint")).is_file());
+                if missing_reader && id == 3 {
+                    continue;
+                }
                 children
                     .0
                     .push(launch_node(&root.join(format!("{id}.json"))));
@@ -178,9 +191,20 @@ fn localhost_signed_authorization_and_mutual_tls_for_both_variants() {
         let report: serde_json::Value =
             serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
         assert_eq!(report["readers"], serde_json::json!([2, 3]));
+        assert_eq!(report["release"]["clock"], "monotonic");
+        assert_eq!(report["release"]["uncertainty_ns"], 0);
+        let release = report["release"]["ns"].as_u64().unwrap();
+        assert_eq!(report["byzantine"], serde_json::json!([]));
         let mut first_hash = None;
         for id in 0..4 {
             let row = &report["nodes"][id.to_string()];
+            if missing_reader && id == 3 {
+                assert!(
+                    row.is_null(),
+                    "the watchdog should finalize with a missing reader"
+                );
+                continue;
+            }
             assert!(
                 row["vk_adopted_at_ns"].is_number(),
                 "{variant} node {id}: {row}"
@@ -193,6 +217,9 @@ fn localhost_signed_authorization_and_mutual_tls_for_both_variants() {
             assert_eq!(row["foreign_shares_after_cleanup"], 0);
             assert_eq!(row["pending_after_cleanup"], 0);
             if [2, 3].contains(&id) {
+                assert_eq!(row["delivery"]["clock"], "monotonic");
+                assert_eq!(row["delivery"]["uncertainty_ns"], 0);
+                assert!(row["delivery"]["ns"].as_u64().unwrap() >= release);
                 let hash = row["delivered_hash"].as_str().unwrap();
                 assert_eq!(row["distinct_shares_verified"], 2);
                 assert_eq!(hash, *first_hash.get_or_insert(hash));

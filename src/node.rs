@@ -1,5 +1,7 @@
 //! Node runtime: TLS transport, peer connections, dispatch, metrics.
 
+use crate::experiment_clock::{EventStamp, ExperimentClock};
+
 use crate::message::{Message, Mid};
 use crate::protocol::{In, Node, Out};
 use anyhow::{bail, Context, Result};
@@ -87,6 +89,8 @@ pub struct Config {
     pub report_payload_hash: bool,
     #[serde(default)]
     pub checkpoint_path: Option<PathBuf>,
+    #[serde(default)]
+    pub experiment_clock: ExperimentClock,
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
 }
@@ -266,6 +270,8 @@ pub struct Metrics {
     pub vk_adopted_at_ns: Option<u64>,
     pub cert_adopted_at_ns: Option<u64>,
     pub recon_done_at_ns: Option<u64>,
+    #[serde(default)]
+    pub delivery: Option<EventStamp>,
     pub done_at_ns: Option<u64>,
     pub delivered: bool,
     pub valid_encoding: Option<bool>,
@@ -420,6 +426,7 @@ impl Config {
 
 pub async fn run(mut cfg: Config) -> Result<()> {
     cfg.validate()?;
+    cfg.experiment_clock.check()?;
     let variant = crate::variant::Variant::try_parse(&cfg.variant)?;
     let (server, client) = tls_configs(&cfg)?;
     cfg.tls_key_pem.zeroize();
@@ -548,6 +555,7 @@ pub async fn run(mut cfg: Config) -> Result<()> {
             outs,
             start_instant,
             cfg.report_payload_hash,
+            cfg.experiment_clock,
         )?;
     }
     let mut reported = false;
@@ -604,6 +612,7 @@ pub async fn run(mut cfg: Config) -> Result<()> {
             outs,
             start_instant,
             cfg.report_payload_hash,
+            cfg.experiment_clock,
         )?;
         let Some(inst) = node.instances.get(&mid) else {
             continue;
@@ -727,7 +736,12 @@ fn dispatch(
     outs: Vec<Out>,
     start: Instant,
     report_payload_hash: bool,
+    clock: ExperimentClock,
 ) -> Result<()> {
+    if outs.iter().any(|out| matches!(out, Out::Deliver(..))) {
+        metrics.delivery = Some(clock.stamp()?);
+        metrics.recon_done_at_ns = Some(elapsed_ns(start));
+    }
     for out in outs {
         match out {
             Out::ToAll(msg) => {
@@ -749,7 +763,6 @@ fn dispatch(
                 use sha2::{Digest, Sha256};
                 metrics.delivered = true;
                 metrics.valid_encoding = Some(payload.is_some());
-                metrics.recon_done_at_ns = Some(elapsed_ns(start));
                 // Application-side experiment output. The protocol state retains neither value.
                 if report_payload_hash {
                     metrics.delivered_hash = payload

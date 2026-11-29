@@ -8,6 +8,7 @@ use axum::{
     Json, Router,
 };
 use clap::{Parser, Subcommand};
+use crbb::experiment_clock::{EventStamp, ExperimentClock};
 use crbb::node::{ControlReceipt, Metrics, ReaderCertificate};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
@@ -16,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::info;
 
@@ -58,6 +59,20 @@ enum Command {
         /// Node receipt public keys. Defaults to receipts.json next to the signing key.
         #[arg(long)]
         receipt_keys: Option<PathBuf>,
+        /// Fault set supplied by the experiment harness.
+        #[arg(long, value_delimiter = ',')]
+        byzantine: Vec<u32>,
+        #[arg(long, default_value = "monotonic")]
+        clock: ExperimentClock,
+        /// Count deliveries up to this many milliseconds after release.
+        #[arg(long, default_value_t = 15000)]
+        observation_ms: u64,
+        /// Allow this many extra milliseconds for delivery reports to arrive.
+        #[arg(long, default_value_t = 5000)]
+        report_grace_ms: u64,
+        /// Finalize a partial report if setup and authorization stall.
+        #[arg(long, default_value_t = 200000)]
+        run_timeout_ms: u64,
         #[arg(long, default_value = "run.json")]
         out: PathBuf,
     },
@@ -80,13 +95,19 @@ struct Controller {
     receipt_keys: Vec<VerifyingKey>,
     message_len: usize,
     out: PathBuf,
+    byzantine: BTreeSet<u32>,
+    clock: ExperimentClock,
+    observation_ms: u64,
+    report_grace: Duration,
 }
 
 #[derive(Default)]
 struct Experiment {
     ready: BTreeSet<u32>,
     adopted: BTreeSet<u32>,
-    authorization_at: Option<Instant>,
+    release_scheduled: bool,
+    release: Option<EventStamp>,
+    finalized: bool,
     metrics: BTreeMap<u32, Metrics>,
 }
 
@@ -99,6 +120,9 @@ struct Report<'a> {
     mid: (u32, u64),
     readers: &'a [u32],
     nodes: &'a BTreeMap<u32, Metrics>,
+    byzantine: &'a BTreeSet<u32>,
+    release: Option<EventStamp>,
+    observation_ms: u64,
 }
 
 #[tokio::main]
@@ -123,12 +147,28 @@ async fn main() -> Result<()> {
             auth_delay_ms,
             signing_key,
             receipt_keys,
+            byzantine,
+            clock,
+            observation_ms,
+            report_grace_ms,
+            run_timeout_ms,
             out,
         } => {
             ensure!(
                 crbb::protocol::valid_population(n, t, c) && sender_id < n,
                 "invalid population"
             );
+            ensure!(
+                byzantine.iter().all(|&id| id < n)
+                    && byzantine.iter().copied().collect::<BTreeSet<_>>().len() == byzantine.len()
+                    && byzantine.len() <= t as usize,
+                "invalid experiment fault set"
+            );
+            ensure!(
+                observation_ms > 0 && run_timeout_ms > 0,
+                "invalid experiment time limit"
+            );
+            clock.check()?;
             if readers.is_empty() {
                 readers.push((0..n).find(|&id| id != sender_id).unwrap());
             }
@@ -182,6 +222,10 @@ async fn main() -> Result<()> {
                 },
                 message_len,
                 out,
+                byzantine: byzantine.into_iter().collect(),
+                clock,
+                observation_ms,
+                report_grace: Duration::from_millis(report_grace_ms),
             });
             let app = Router::new()
                 .route("/register", post(register))
@@ -192,8 +236,15 @@ async fn main() -> Result<()> {
                 .route("/cert", get(certificate))
                 .route("/done", post(done))
                 .route("/finished", get(finished))
-                .with_state(controller);
+                .with_state(controller.clone());
             let listener = tokio::net::TcpListener::bind(bind).await?;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(run_timeout_ms)).await;
+                let mut state = controller.state.lock().await;
+                if state.release.is_none() {
+                    controller.write_report(&mut state).await;
+                }
+            });
             info!(addr = %bind, "controller listening");
             axum::serve(listener, app).await?;
             Ok(())
@@ -243,8 +294,34 @@ async fn adopted(
         return StatusCode::BAD_REQUEST;
     }
     state.adopted.insert(req.id);
-    if state.authorization_at.is_none() && controller.wait_for.is_subset(&state.adopted) {
-        state.authorization_at = Some(Instant::now() + controller.auth_delay);
+    if !state.release_scheduled && !state.finalized && controller.wait_for.is_subset(&state.adopted)
+    {
+        state.release_scheduled = true;
+        let release_time = tokio::time::Instant::now() + controller.auth_delay;
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(release_time).await;
+            let observation_end = {
+                let mut state = controller.state.lock().await;
+                if state.finalized {
+                    return;
+                }
+                match controller.clock.stamp() {
+                    Ok(stamp) => state.release = Some(stamp),
+                    Err(error) => {
+                        tracing::error!(%error, "could not timestamp certificate release");
+                        controller.write_report(&mut state).await;
+                        return;
+                    }
+                }
+                tokio::time::Instant::now()
+                    + Duration::from_millis(controller.observation_ms)
+                    + controller.report_grace
+            };
+            tokio::time::sleep_until(observation_end).await;
+            let mut state = controller.state.lock().await;
+            controller.write_report(&mut state).await;
+        });
     }
     StatusCode::OK
 }
@@ -259,18 +336,13 @@ async fn progress(State(controller): State<Arc<Controller>>) -> Json<serde_json:
     Json(serde_json::json!({
         "adopted": state.adopted,
         "reported": state.metrics.keys().collect::<Vec<_>>(),
-        "authorized": state.authorization_at.is_some_and(|time| time <= Instant::now()),
+        "authorized": state.release.is_some(),
     }))
 }
 
 async fn certificate(State(controller): State<Arc<Controller>>) -> Json<Option<ReaderCertificate>> {
     let state = controller.state.lock().await;
-    Json(
-        state
-            .authorization_at
-            .filter(|&time| time <= Instant::now())
-            .map(|_| controller.certificate.clone()),
-    )
+    Json(state.release.map(|_| controller.certificate.clone()))
 }
 
 async fn done(
@@ -284,35 +356,51 @@ async fn done(
         return StatusCode::BAD_REQUEST;
     };
     let mut state = controller.state.lock().await;
-    state.metrics.insert(req.id, metrics);
-    if state.metrics.len() == controller.n as usize {
+    if state.finalized {
+        return StatusCode::OK;
+    }
+    state.metrics.entry(req.id).or_insert(metrics);
+    if state.metrics.len() == controller.n as usize && !controller.write_report(&mut state).await {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    StatusCode::OK
+}
+
+impl Controller {
+    async fn write_report(&self, state: &mut Experiment) -> bool {
+        if state.finalized {
+            return true;
+        }
         let report = Report {
-            n: controller.n,
-            t: controller.t,
-            c: controller.c,
-            message_len: controller.message_len,
-            mid: controller.certificate.mid,
-            readers: &controller.certificate.readers,
+            n: self.n,
+            t: self.t,
+            c: self.c,
+            message_len: self.message_len,
+            mid: self.certificate.mid,
+            readers: &self.certificate.readers,
             nodes: &state.metrics,
+            byzantine: &self.byzantine,
+            release: state.release,
+            observation_ms: self.observation_ms,
         };
         let result = async {
-            let temp = controller.out.with_extension("json.tmp");
+            let temp = self.out.with_extension("json.tmp");
             tokio::fs::write(&temp, serde_json::to_vec_pretty(&report)?).await?;
-            tokio::fs::rename(&temp, &controller.out).await?;
+            tokio::fs::rename(&temp, &self.out).await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
         if let Err(error) = result {
             tracing::error!(%error, "could not write metrics");
-            state.metrics.remove(&req.id);
-            return StatusCode::INTERNAL_SERVER_ERROR;
+            return false;
         }
+        state.finalized = true;
+        true
     }
-    StatusCode::OK
 }
 
 async fn finished(State(controller): State<Arc<Controller>>) -> Json<serde_json::Value> {
-    let finished = controller.state.lock().await.metrics.len() == controller.n as usize;
+    let finished = controller.state.lock().await.finalized;
     Json(serde_json::json!({"finished": finished}))
 }
 

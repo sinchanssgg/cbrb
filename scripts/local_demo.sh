@@ -32,13 +32,22 @@ python3 scripts/cluster_config.py --tls "$work/tls" --out "$work/config" \
     --controller "http://$controller" --t 2 --c 1 --variant "$variant" \
     --payload "$work/payload" --timeout-ms 15000 "${addresses[@]:0:7}"
 "$binaries/controller" serve --n 7 --t 2 --c 1 --message-len 15 \
-    --bind "$controller" --readers 3,4 --auth-delay-ms 0 \
-    --signing-key "$work/tls/controller.key" --out "$output" &
+    --bind "$controller" --readers 3,4 --auth-delay-ms 0 --run-timeout-ms 15000 \
+    --signing-key "$work/tls/controller.key" --out "$work/run.json" &
 children+=("$!")
 for i in {0..6}; do
     "$binaries/node" --config "$work/config/$i.json" &
     children+=("$!")
 done
-for pid in "${children[@]:1}"; do wait "$pid"; done
-python3 scripts/check_byz.py s1 "$output"
+deadline=$((SECONDS + 36))
+until [[ -f "$work/run.json" ]]; do
+    if (( SECONDS >= deadline )) || ! kill -0 "${children[0]}" 2>/dev/null; then
+        printf 'Controller did not write a report.\n' >&2
+        exit 1
+    fi
+    sleep 0.1
+done
+cp "$work/run.json" "$output"
 printf 'Metrics: %s\n' "$output"
+python3 scripts/check_byz.py s1 "$output"
+for pid in "${children[@]:1}"; do wait "$pid"; done

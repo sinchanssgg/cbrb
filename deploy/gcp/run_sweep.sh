@@ -46,26 +46,30 @@ controller=${ips[0]}:18080
 peers=()
 for ip in "${ips[@]}"; do peers+=("$ip:19000"); done
 python3 scripts/cluster_config.py --tls "$local_run/tls" --out "$local_run/config" \
-    --controller "http://$controller" --t "$t" --c "$c" --variant "$variant" \
+    --controller "http://$controller" --clock utc --t "$t" --c "$c" --variant "$variant" \
     --payload "$payload" "${peers[@]}"
 size=$(wc -c < "$payload")
 
 for i in "${!names[@]}"; do
     vm=${names[i]}
-    gcloud compute ssh "$vm" "${cloud[@]}" --command "umask 077; mkdir '$remote_run'"
+    gcloud compute ssh "$vm" "${cloud[@]}" --command \
+        "chronyc -n waitsync 30 0.001 0 1 && umask 077 && mkdir '$remote_run'"
     gcloud compute scp "${cloud[@]}" "$binaries/node" "$local_run/config/$i.json" "$vm:$remote_run/"
 done
 gcloud compute scp "${cloud[@]}" "$binaries/controller" "$local_run/tls/controller.key" "$local_run/tls/receipts.json" "${names[0]}:$remote_run/"
 gcloud compute ssh "${names[0]}" "${cloud[@]}" --command \
-    "cd '$remote_run' && chmod 700 controller && chmod 600 controller.key && timeout 210s ./controller serve --bind '$controller' --n '$n' --t '$t' --c '$c' --message-len '$size' --readers '$readers' --signing-key controller.key --out metrics.json" &
+    "cd '$remote_run' && chmod 700 controller && chmod 600 controller.key && timeout 230s ./controller serve --clock utc --bind '$controller' --n '$n' --t '$t' --c '$c' --message-len '$size' --readers '$readers' --signing-key controller.key --out metrics.json" &
 children+=("$!")
 for i in "${!names[@]}"; do
     gcloud compute ssh "${names[i]}" "${cloud[@]}" --command \
         "cd '$remote_run' && chmod 700 node && chmod 600 '$i.json' && ./node --config '$i.json'" &
     children+=("$!")
 done
-for pid in "${children[@]:1}"; do wait "$pid"; done
+# The controller can finalize a partial report after a crashed node.
+gcloud compute ssh "${names[0]}" "${cloud[@]}" --command \
+    "timeout 225s sh -c 'until test -f $remote_run/metrics.json; do sleep 1; done'"
 mkdir -p "$(dirname "$output")"
 gcloud compute scp "${cloud[@]}" "${names[0]}:$remote_run/metrics.json" "$output"
-python3 scripts/check_byz.py s1 "$output"
 printf 'Metrics: %s\n' "$output"
+python3 scripts/check_byz.py s1 "$output"
+for pid in "${children[@]:1}"; do wait "$pid"; done

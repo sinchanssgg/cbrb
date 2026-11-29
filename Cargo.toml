@@ -22,6 +22,7 @@ rustls-pemfile = "2"
 ed25519-dalek = { version = "2", features = ["serde", "rand_core"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hex = "0.4"

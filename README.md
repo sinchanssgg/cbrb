@@ -55,3 +55,23 @@ with the same config while the sender stays offline. Keep the controller
 running and use its `--auth-delay-ms` option to leave time for the restart.
 Checkpoints are sealed when authorization begins to prevent replay of a
 completed delivery. The localhost tests exercise this restart path.
+
+## Recovery latency
+
+The controller records one release timestamp when the certificate becomes
+available at `/cert`. Each node timestamps its delivery event before sending
+its metrics. The aggregator subtracts the release timestamp from the latest
+delivery among the certified readers outside the harness's fault set
+(`controller serve --byzantine`). This includes certificate polling and
+propagation. The localhost runner uses the host's shared monotonic clock.
+
+The controller defaults to a 15-second observation window after release and
+allows five more seconds for reports to arrive. It writes partial reports
+when the window and grace period expire. Incomplete broadcasts remain in the
+CSV and contribute no recovery latency to the figure. If the estimated clock
+error overlaps the end of the observation window, the CSV marks the result
+`window_uncertain` and also excludes it from the figure.
+
+The CSV and figures keep maximum local certificate-adoption-to-delivery time
+as a separate diagnostic. Legacy logs with just local timestamps are marked
+`legacy_missing_timestamps` and require a rerun for the recovery figure.

@@ -18,6 +18,7 @@ def main():
     parser.add_argument("--sender", default=0, type=int)
     parser.add_argument("--sequence", default=1, type=int)
     parser.add_argument("--variant", default="cbrb-h", choices=["cbrb", "cbrb-h"])
+    parser.add_argument("--clock", default="monotonic", choices=["monotonic", "utc"])
     parser.add_argument("--timeout-ms", default=180_000, type=int)
     parser.add_argument("--report-payload-hash", action="store_true")
     parser.add_argument("peers", nargs="+", help="HOST:PORT for each process, in ID order")
@@ -47,7 +48,7 @@ def main():
             peers=peers, controller_addr=args.controller, tls_cert_pem=cert,
             tls_key_pem=key, ca_cert_pem=ca, controller_pubkey=controller_key,
             variant=args.variant, timeout_ms=args.timeout_ms, controller_receipt_key=receipt_key,
-            report_payload_hash=args.report_payload_hash,
+            report_payload_hash=args.report_payload_hash, experiment_clock=args.clock,
         )
         with (args.out / f"{i}.json").open("x") as output:
             json.dump(config, output)
